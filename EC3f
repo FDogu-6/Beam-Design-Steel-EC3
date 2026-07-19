@@ -1,0 +1,909 @@
+import json
+import math
+import os
+from dataclasses import dataclass, asdict
+from typing import Dict, List, Tuple
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+import numpy as np
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+from matplotlib.patches import Rectangle
+
+
+DEFAULT_PROFILE_CATALOG = [
+    {"name": "IPE 200", "family": "IPE", "h_mm": 200.0, "b_mm": 100.0, "tw_mm": 5.6, "tf_mm": 8.5, "r_mm": 12.0},
+    {"name": "IPE 240", "family": "IPE", "h_mm": 240.0, "b_mm": 120.0, "tw_mm": 6.2, "tf_mm": 9.8, "r_mm": 15.0},
+    {"name": "IPE 270", "family": "IPE", "h_mm": 270.0, "b_mm": 135.0, "tw_mm": 6.6, "tf_mm": 10.2, "r_mm": 15.0},
+    {"name": "IPE 300", "family": "IPE", "h_mm": 300.0, "b_mm": 150.0, "tw_mm": 7.1, "tf_mm": 10.7, "r_mm": 15.0},
+    {"name": "IPE 360", "family": "IPE", "h_mm": 360.0, "b_mm": 170.0, "tw_mm": 8.0, "tf_mm": 12.7, "r_mm": 18.0},
+    {"name": "HEA 200", "family": "HEA", "h_mm": 190.0, "b_mm": 200.0, "tw_mm": 6.5, "tf_mm": 10.0, "r_mm": 18.0},
+    {"name": "HEA 240", "family": "HEA", "h_mm": 230.0, "b_mm": 240.0, "tw_mm": 7.5, "tf_mm": 12.0, "r_mm": 21.0},
+    {"name": "HEA 300", "family": "HEA", "h_mm": 290.0, "b_mm": 300.0, "tw_mm": 8.5, "tf_mm": 14.0, "r_mm": 27.0},
+    {"name": "HEB 200", "family": "HEB", "h_mm": 200.0, "b_mm": 200.0, "tw_mm": 9.0, "tf_mm": 15.0, "r_mm": 18.0},
+    {"name": "HEB 240", "family": "HEB", "h_mm": 240.0, "b_mm": 240.0, "tw_mm": 10.0, "tf_mm": 17.0, "r_mm": 21.0},
+]
+
+STEEL_GRADES = {
+    "S235": 235.0,
+    "S275": 275.0,
+    "S355": 355.0,
+}
+
+BUCKLING_CURVES = {
+    "a0": 0.13,
+    "a": 0.21,
+    "b": 0.34,
+    "c": 0.49,
+    "d": 0.76,
+}
+
+
+@dataclass
+class SteelMemberInputs:
+    member_type: str = "Beam"  # Beam or Column
+    profile_mode: str = "Catalogue"  # Catalogue or Custom
+    profile_name: str = "HEB 240"
+
+    h_mm: float = 240.0
+    b_mm: float = 240.0
+    tw_mm: float = 10.0
+    tf_mm: float = 17.0
+    r_mm: float = 21.0
+
+    steel_grade: str = "S355"
+    gamma_M0: float = 1.0
+    gamma_M1: float = 1.0
+
+    NEd_kN: float = 0.0
+    VEd_kN: float = 120.0
+    MyEd_kNm: float = 180.0
+    MzEd_kNm: float = 0.0
+    Lt_m: float = 6.0
+
+    Ly_m: float = 3.0
+    Lz_m: float = 3.0
+    ky: float = 1.0
+    kz: float = 1.0
+    klt: float = 1.0
+
+    buckling_curve_y: str = "b"
+    buckling_curve_z: str = "c"
+    ltb_curve: str = "b"
+
+    support_left_flange: bool = False
+    support_right_flange: bool = False
+    load_on_top_flange: bool = True
+    intermediate_restraints: int = 0
+
+    def to_json(self) -> Dict:
+        return asdict(self)
+
+
+class SteelProfileCatalog:
+    def __init__(self, profiles: List[Dict]):
+        self.profiles = {p["name"]: dict(p) for p in profiles}
+
+    def names(self) -> List[str]:
+        return sorted(self.profiles.keys())
+
+    def get(self, name: str) -> Dict:
+        return dict(self.profiles[name])
+
+    def load_json(self, path: str):
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for p in data:
+            self.profiles[p["name"]] = p
+
+    def save_json(self, path: str):
+        items = [self.profiles[name] for name in self.names()]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False, indent=2)
+
+
+def fy_from_grade(grade: str) -> float:
+    return STEEL_GRADES.get(grade, 355.0)
+
+
+def epsilon_factor(fy_mpa: float) -> float:
+    return math.sqrt(235.0 / fy_mpa)
+
+
+def profile_geometry(inp: SteelMemberInputs) -> Dict[str, float]:
+    h = inp.h_mm
+    b = inp.b_mm
+    tw = inp.tw_mm
+    tf = inp.tf_mm
+    r = inp.r_mm
+    hw = max(h - 2.0 * tf - 2.0 * r, 1e-6)
+    cf = max((b - tw - 2.0 * r) / 2.0, 1e-6)
+    return {"h": h, "b": b, "tw": tw, "tf": tf, "r": r, "hw": hw, "cf": cf}
+
+
+def profile_properties(inp: SteelMemberInputs) -> Dict[str, float]:
+    g = profile_geometry(inp)
+    h, b, tw, tf = g["h"], g["b"], g["tw"], g["tf"]
+    hw = max(h - 2.0 * tf, 1e-6)
+
+    area = 2.0 * b * tf + hw * tw
+    iy = 2.0 * ((b * tf ** 3) / 12.0 + b * tf * (h / 2.0 - tf / 2.0) ** 2) + (tw * hw ** 3) / 12.0
+    iz = 2.0 * (tf * b ** 3 / 12.0) + hw * tw ** 3 / 12.0
+    wel_y = iy / (h / 2.0)
+    wel_z = iz / (b / 2.0)
+
+    aw_top = b * tf
+    aw_half_web = tw * hw / 2.0
+    y_fl = h / 2.0 - tf / 2.0
+    y_web = hw / 4.0
+    wpl_y = 2.0 * (aw_top * y_fl + aw_half_web * y_web)
+
+    left_half_flange = tf * (b / 2.0)
+    web_half = hw * (tw / 2.0)
+    x_fl = b / 4.0
+    x_web = tw / 4.0
+    wpl_z = 2.0 * (2.0 * left_half_flange * x_fl + web_half * x_web)
+
+    av_z = hw * tw
+    iy_cm4 = iy / 1e4
+    iz_cm4 = iz / 1e4
+    area_cm2 = area / 100.0
+    ry = math.sqrt(iy / area)
+    rz = math.sqrt(iz / area)
+
+    return {
+        "A_mm2": area,
+        "A_cm2": area_cm2,
+        "Iy_mm4": iy,
+        "Iz_mm4": iz,
+        "Iy_cm4": iy_cm4,
+        "Iz_cm4": iz_cm4,
+        "Wel_y_mm3": wel_y,
+        "Wel_z_mm3": wel_z,
+        "Wpl_y_mm3": wpl_y,
+        "Wpl_z_mm3": wpl_z,
+        "Av_z_mm2": av_z,
+        "iy_mm": ry,
+        "iz_mm": rz,
+    }
+
+
+def classify_outstand_flange(cf_over_tf: float, eps: float) -> Tuple[int, str, List[Tuple[int, float]]]:
+    limits = [(1, 9 * eps), (2, 10 * eps), (3, 14 * eps)]
+    for cls, lim in limits:
+        if cf_over_tf <= lim:
+            return cls, "Flange outstand in compression", limits
+    return 4, "Flange outstand in compression", limits
+
+
+def classify_internal_web_bending(hw_over_tw: float, eps: float) -> Tuple[int, str, List[Tuple[int, float]]]:
+    limits = [(1, 72 * eps), (2, 83 * eps), (3, 124 * eps)]
+    for cls, lim in limits:
+        if hw_over_tw <= lim:
+            return cls, "Web in bending", limits
+    return 4, "Web in bending", limits
+
+
+def classify_internal_web_compression(hw_over_tw: float, eps: float) -> Tuple[int, str, List[Tuple[int, float]]]:
+    limits = [(1, 33 * eps), (2, 38 * eps), (3, 42 * eps)]
+    for cls, lim in limits:
+        if hw_over_tw <= lim:
+            return cls, "Web in compression", limits
+    return 4, "Web in compression", limits
+
+
+def section_classification(inp: SteelMemberInputs) -> Dict:
+    fy = fy_from_grade(inp.steel_grade)
+    eps = epsilon_factor(fy)
+    g = profile_geometry(inp)
+    cf_tf = g["cf"] / g["tf"]
+    hw_tw = g["hw"] / g["tw"]
+
+    flange_class, flange_desc, flange_limits = classify_outstand_flange(cf_tf, eps)
+    if inp.member_type == "Beam":
+        web_class, web_desc, web_limits = classify_internal_web_bending(hw_tw, eps)
+    else:
+        web_class, web_desc, web_limits = classify_internal_web_compression(hw_tw, eps)
+
+    overall = max(flange_class, web_class)
+    return {
+        "epsilon": eps,
+        "cf_tf": cf_tf,
+        "hw_tw": hw_tw,
+        "flange_class": flange_class,
+        "web_class": web_class,
+        "overall_class": overall,
+        "flange_desc": flange_desc,
+        "web_desc": web_desc,
+        "flange_limits": flange_limits,
+        "web_limits": web_limits,
+    }
+
+
+def section_resistances(inp: SteelMemberInputs) -> Dict[str, float]:
+    fy = fy_from_grade(inp.steel_grade)
+    props = profile_properties(inp)
+    cls = section_classification(inp)["overall_class"]
+    gamma_M0 = inp.gamma_M0
+
+    wy = props["Wpl_y_mm3"] if cls <= 2 else props["Wel_y_mm3"]
+    wz = props["Wpl_z_mm3"] if cls <= 2 else props["Wel_z_mm3"]
+
+    npl_rd = props["A_mm2"] * fy / gamma_M0 / 1000.0
+    vpl_rd = props["Av_z_mm2"] * fy / (math.sqrt(3.0) * gamma_M0) / 1000.0
+    my_rd = wy * fy / gamma_M0 / 1e6
+    mz_rd = wz * fy / gamma_M0 / 1e6
+
+    return {
+        "Npl_Rd_kN": npl_rd,
+        "Vpl_Rd_kN": vpl_rd,
+        "My_Rd_kNm": my_rd,
+        "Mz_Rd_kNm": mz_rd,
+        "section_modulus_y_mm3": wy,
+        "section_modulus_z_mm3": wz,
+    }
+
+
+def section_utilization(inp: SteelMemberInputs) -> Dict[str, float]:
+    rd = section_resistances(inp)
+    n_ratio = abs(inp.NEd_kN) / max(rd["Npl_Rd_kN"], 1e-9)
+    v_ratio = abs(inp.VEd_kN) / max(rd["Vpl_Rd_kN"], 1e-9)
+    my_ratio = abs(inp.MyEd_kNm) / max(rd["My_Rd_kNm"], 1e-9)
+    mz_ratio = abs(inp.MzEd_kNm) / max(rd["Mz_Rd_kNm"], 1e-9)
+
+    interaction = n_ratio + my_ratio + mz_ratio
+    return {
+        "n_ratio": n_ratio,
+        "v_ratio": v_ratio,
+        "my_ratio": my_ratio,
+        "mz_ratio": mz_ratio,
+        "interaction_linear": interaction,
+    }
+
+
+def euler_buckling_resistance(inp: SteelMemberInputs, axis: str) -> Dict[str, float]:
+    fy = fy_from_grade(inp.steel_grade)
+    props = profile_properties(inp)
+    area = props["A_mm2"]
+    e_mod = 210000.0
+    gamma_M1 = inp.gamma_M1
+
+    if axis == "y":
+        Lcr = inp.Ly_m * 1000.0 * inp.ky
+        i = props["iy_mm"]
+        alpha = BUCKLING_CURVES[inp.buckling_curve_y]
+    else:
+        Lcr = inp.Lz_m * 1000.0 * inp.kz
+        i = props["iz_mm"]
+        alpha = BUCKLING_CURVES[inp.buckling_curve_z]
+
+    slenderness = Lcr / max(i, 1e-9)
+    lambda_bar = slenderness * math.sqrt(fy / (math.pi ** 2 * e_mod))
+    phi = 0.5 * (1.0 + alpha * (lambda_bar - 0.2) + lambda_bar ** 2)
+    chi = 1.0 / (phi + math.sqrt(max(phi ** 2 - lambda_bar ** 2, 0.0)))
+    chi = min(max(chi, 0.0), 1.0)
+    nb_rd = chi * area * fy / gamma_M1 / 1000.0
+
+    return {
+        "axis": axis,
+        "Lcr_mm": Lcr,
+        "slenderness": slenderness,
+        "lambda_bar": lambda_bar,
+        "alpha": alpha,
+        "chi": chi,
+        "Nb_Rd_kN": nb_rd,
+    }
+
+
+def lateral_torsional_buckling(inp: SteelMemberInputs) -> Dict[str, float]:
+    fy = fy_from_grade(inp.steel_grade)
+    gamma_M1 = inp.gamma_M1
+    props = profile_properties(inp)
+    alpha_lt = BUCKLING_CURVES[inp.ltb_curve]
+
+    restraint_bonus = 1.0 / (1.0 + max(inp.intermediate_restraints, 0))
+    support_factor = 1.0
+    if inp.support_left_flange:
+        support_factor *= 0.92
+    if inp.support_right_flange:
+        support_factor *= 0.92
+    if not inp.load_on_top_flange:
+        support_factor *= 0.95
+
+    lt_eff = inp.Lt_m * 1000.0 * inp.klt * support_factor * max(restraint_bonus, 0.25)
+    iz = props["Iz_mm4"]
+    i_torsion_equiv = math.sqrt(max(iz / max(props["A_mm2"], 1e-9), 1e-9))
+    lambda_lt = lt_eff / max(i_torsion_equiv, 1e-9) * math.sqrt(fy / (math.pi ** 2 * 210000.0)) * 0.55
+
+    phi_lt = 0.5 * (1.0 + alpha_lt * (lambda_lt - 0.2) + lambda_lt ** 2)
+    chi_lt = 1.0 / (phi_lt + math.sqrt(max(phi_lt ** 2 - lambda_lt ** 2, 0.0)))
+    chi_lt = min(max(chi_lt, 0.0), 1.0)
+
+    cls = section_classification(inp)["overall_class"]
+    wy = props["Wpl_y_mm3"] if cls <= 2 else props["Wel_y_mm3"]
+    mb_rd = chi_lt * wy * fy / gamma_M1 / 1e6
+
+    return {
+        "Lt_eff_mm": lt_eff,
+        "lambda_LT": lambda_lt,
+        "alpha_LT": alpha_lt,
+        "chi_LT": chi_lt,
+        "Mb_Rd_kNm": mb_rd,
+    }
+
+
+def formula_rows(inp: SteelMemberInputs) -> List[Tuple[str, str, str, str]]:
+    props = profile_properties(inp)
+    cl = section_classification(inp)
+    rd = section_resistances(inp)
+    buck_y = euler_buckling_resistance(inp, "y")
+    buck_z = euler_buckling_resistance(inp, "z")
+    ltb = lateral_torsional_buckling(inp)
+
+    return [
+        ("A", f"{props['A_cm2']:.2f} cm²", "A = 2 b tf + (h-2tf) tw", "EC3 géométrie"),
+        ("Wel,y", f"{props['Wel_y_mm3'] / 1e3:.1f} cm³", "Wel = I / ymax", "EN 1993-1-1 §6.2"),
+        ("Wpl,y", f"{props['Wpl_y_mm3'] / 1e3:.1f} cm³", "Wpl via 1er moment plastique", "EN 1993-1-1 §6.2"),
+        ("Classe section", str(cl["overall_class"]), "max(classe semelle, classe âme)", "EN 1993-1-1 §5.5"),
+        ("Npl,Rd", f"{rd['Npl_Rd_kN']:.1f} kN", "A fy / gammaM0", "EN 1993-1-1 §6.2.4"),
+        ("Vpl,Rd", f"{rd['Vpl_Rd_kN']:.1f} kN", "Av fy / (sqrt(3) gammaM0)", "EN 1993-1-1 §6.2.6"),
+        ("My,Rd", f"{rd['My_Rd_kNm']:.1f} kNm", "W fy / gammaM0", "EN 1993-1-1 §6.2.5"),
+        ("chi_y", f"{buck_y['chi']:.3f}", "Courbe de flambement", "EN 1993-1-1 §6.3.1"),
+        ("Nb,Rd,y", f"{buck_y['Nb_Rd_kN']:.1f} kN", "chi A fy / gammaM1", "EN 1993-1-1 §6.3.1"),
+        ("chi_z", f"{buck_z['chi']:.3f}", "Courbe de flambement", "EN 1993-1-1 §6.3.1"),
+        ("Nb,Rd,z", f"{buck_z['Nb_Rd_kN']:.1f} kN", "chi A fy / gammaM1", "EN 1993-1-1 §6.3.1"),
+        ("chi_LT", f"{ltb['chi_LT']:.3f}", "Réduction au déversement", "EN 1993-1-1 §6.3.2"),
+        ("Mb,Rd", f"{ltb['Mb_Rd_kNm']:.1f} kNm", "chiLT W fy / gammaM1", "EN 1993-1-1 §6.3.2"),
+    ]
+
+
+class LabeledEntry(ttk.Frame):
+    def __init__(self, master, text, var, width=12):
+        super().__init__(master)
+        ttk.Label(self, text=text).pack(side="left", padx=(0, 6))
+        ttk.Entry(self, textvariable=var, width=width).pack(side="left")
+
+
+class LabeledCombo(ttk.Frame):
+    def __init__(self, master, text, var, values, width=16, state="readonly"):
+        super().__init__(master)
+        ttk.Label(self, text=text).pack(side="left", padx=(0, 6))
+        self.combo = ttk.Combobox(self, textvariable=var, values=values, width=width, state=state)
+        self.combo.pack(side="left")
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Dimensionnement acier EC3 - poutres et colonnes")
+        self.geometry("1520x950")
+        self.catalog = SteelProfileCatalog(DEFAULT_PROFILE_CATALOG)
+        self.inputs = SteelMemberInputs()
+        self._build_vars()
+        self._build_ui()
+        self._sync_profile_to_vars()
+        self.compute_and_refresh()
+
+    def _build_vars(self):
+        self.vars = {
+            "member_type": tk.StringVar(value=self.inputs.member_type),
+            "profile_mode": tk.StringVar(value=self.inputs.profile_mode),
+            "profile_name": tk.StringVar(value=self.inputs.profile_name),
+            "steel_grade": tk.StringVar(value=self.inputs.steel_grade),
+            "h": tk.DoubleVar(value=self.inputs.h_mm),
+            "b": tk.DoubleVar(value=self.inputs.b_mm),
+            "tw": tk.DoubleVar(value=self.inputs.tw_mm),
+            "tf": tk.DoubleVar(value=self.inputs.tf_mm),
+            "r": tk.DoubleVar(value=self.inputs.r_mm),
+            "gamma_M0": tk.DoubleVar(value=self.inputs.gamma_M0),
+            "gamma_M1": tk.DoubleVar(value=self.inputs.gamma_M1),
+            "NEd": tk.DoubleVar(value=self.inputs.NEd_kN),
+            "VEd": tk.DoubleVar(value=self.inputs.VEd_kN),
+            "MyEd": tk.DoubleVar(value=self.inputs.MyEd_kNm),
+            "MzEd": tk.DoubleVar(value=self.inputs.MzEd_kNm),
+            "Lt": tk.DoubleVar(value=self.inputs.Lt_m),
+            "Ly": tk.DoubleVar(value=self.inputs.Ly_m),
+            "Lz": tk.DoubleVar(value=self.inputs.Lz_m),
+            "ky": tk.DoubleVar(value=self.inputs.ky),
+            "kz": tk.DoubleVar(value=self.inputs.kz),
+            "klt": tk.DoubleVar(value=self.inputs.klt),
+            "buckling_curve_y": tk.StringVar(value=self.inputs.buckling_curve_y),
+            "buckling_curve_z": tk.StringVar(value=self.inputs.buckling_curve_z),
+            "ltb_curve": tk.StringVar(value=self.inputs.ltb_curve),
+            "support_left_flange": tk.BooleanVar(value=self.inputs.support_left_flange),
+            "support_right_flange": tk.BooleanVar(value=self.inputs.support_right_flange),
+            "load_on_top_flange": tk.BooleanVar(value=self.inputs.load_on_top_flange),
+            "intermediate_restraints": tk.IntVar(value=self.inputs.intermediate_restraints),
+        }
+
+    def _build_ui(self):
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=8, pady=8)
+        ttk.Button(top, text="Calculer / mettre à jour", command=self.compute_and_refresh).pack(side="left")
+        ttk.Button(top, text="Enregistrer cas JSON", command=self.save_case_json).pack(side="left", padx=4)
+        ttk.Button(top, text="Charger cas JSON", command=self.load_case_json).pack(side="left", padx=4)
+        ttk.Button(top, text="Charger catalogue profils", command=self.load_catalog_json).pack(side="left", padx=4)
+        ttk.Button(top, text="Exporter catalogue profils", command=self.export_catalog_json).pack(side="left", padx=4)
+
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True)
+
+        self.tab_inputs = ttk.Frame(self.nb)
+        self.tab_summary = ttk.Frame(self.nb)
+        self.tab_section = ttk.Frame(self.nb)
+        self.tab_class = ttk.Frame(self.nb)
+        self.tab_resistance = ttk.Frame(self.nb)
+        self.tab_buckling = ttk.Frame(self.nb)
+        self.tab_ltb = ttk.Frame(self.nb)
+        self.tab_formulas = ttk.Frame(self.nb)
+
+        for tab, title in [
+            (self.tab_inputs, "Inputs"),
+            (self.tab_summary, "Synthèse"),
+            (self.tab_section, "Section & profil"),
+            (self.tab_class, "Classe 1-4"),
+            (self.tab_resistance, "N-V-M"),
+            (self.tab_buckling, "Flambement"),
+            (self.tab_ltb, "Déversement"),
+            (self.tab_formulas, "Valeurs + formules"),
+        ]:
+            self.nb.add(tab, text=title)
+
+        self._build_inputs_tab()
+        self._build_summary_tab()
+        self._build_section_tab()
+        self._build_class_tab()
+        self._build_resistance_tab()
+        self._build_buckling_tab()
+        self._build_ltb_tab()
+        self._build_formulas_tab()
+
+    def _build_inputs_tab(self):
+        frm = ttk.Frame(self.tab_inputs)
+        frm.pack(fill="both", expand=True, padx=10, pady=10)
+        frm.columnconfigure((0, 1, 2), weight=1)
+
+        lf0 = ttk.LabelFrame(frm, text="Type d'élément et catalogue")
+        lf1 = ttk.LabelFrame(frm, text="Géométrie profil")
+        lf2 = ttk.LabelFrame(frm, text="Actions et matériau")
+        lf3 = ttk.LabelFrame(frm, text="Stabilité globale")
+        lf4 = ttk.LabelFrame(frm, text="Conditions limites")
+
+        lf0.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        lf1.grid(row=0, column=1, sticky="nsew", padx=6, pady=6)
+        lf2.grid(row=0, column=2, sticky="nsew", padx=6, pady=6)
+        lf3.grid(row=1, column=0, sticky="nsew", padx=6, pady=6)
+        lf4.grid(row=1, column=1, columnspan=2, sticky="nsew", padx=6, pady=6)
+
+        LabeledCombo(lf0, "Élément", self.vars["member_type"], ["Beam", "Column"], width=14).grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        LabeledCombo(lf0, "Mode profil", self.vars["profile_mode"], ["Catalogue", "Custom"], width=14).grid(row=1, column=0, sticky="w", padx=8, pady=4)
+        self.profile_combo = LabeledCombo(lf0, "Profil", self.vars["profile_name"], self.catalog.names(), width=16)
+        self.profile_combo.grid(row=2, column=0, sticky="w", padx=8, pady=4)
+        ttk.Button(lf0, text="Appliquer profil catalogue", command=self.apply_catalog_profile).grid(row=3, column=0, sticky="w", padx=8, pady=6)
+
+        for i, key_label in enumerate([
+            ("h", "h (mm)"), ("b", "b (mm)"), ("tw", "tw (mm)"), ("tf", "tf (mm)"), ("r", "r (mm)"),
+        ]):
+            k, label = key_label
+            LabeledEntry(lf1, label, self.vars[k], width=14).grid(row=i, column=0, sticky="w", padx=8, pady=4)
+
+        actions = [
+            ("steel_grade", "Acier", "combo"),
+            ("gamma_M0", "gamma_M0", "entry"),
+            ("gamma_M1", "gamma_M1", "entry"),
+            ("NEd", "NEd (kN)", "entry"),
+            ("VEd", "VEd (kN)", "entry"),
+            ("MyEd", "MyEd (kNm)", "entry"),
+            ("MzEd", "MzEd (kNm)", "entry"),
+        ]
+        row = 0
+        for key, label, kind in actions:
+            if kind == "combo":
+                LabeledCombo(lf2, label, self.vars[key], list(STEEL_GRADES.keys()), width=10).grid(row=row, column=0, sticky="w", padx=8, pady=4)
+            else:
+                LabeledEntry(lf2, label, self.vars[key], width=14).grid(row=row, column=0, sticky="w", padx=8, pady=4)
+            row += 1
+
+        stability = [
+            ("Ly", "Ly (m)"), ("Lz", "Lz (m)"), ("Lt", "Lt (m)"),
+            ("ky", "ky"), ("kz", "kz"), ("klt", "kLT"),
+        ]
+        for i, (k, label) in enumerate(stability):
+            LabeledEntry(lf3, label, self.vars[k], width=14).grid(row=i, column=0, sticky="w", padx=8, pady=4)
+        LabeledCombo(lf3, "Courbe flamb. y", self.vars["buckling_curve_y"], list(BUCKLING_CURVES.keys()), width=8).grid(row=6, column=0, sticky="w", padx=8, pady=4)
+        LabeledCombo(lf3, "Courbe flamb. z", self.vars["buckling_curve_z"], list(BUCKLING_CURVES.keys()), width=8).grid(row=7, column=0, sticky="w", padx=8, pady=4)
+        LabeledCombo(lf3, "Courbe dévers.", self.vars["ltb_curve"], list(BUCKLING_CURVES.keys()), width=8).grid(row=8, column=0, sticky="w", padx=8, pady=4)
+
+        ttk.Checkbutton(lf4, text="Semelle comprimée bloquée à gauche", variable=self.vars["support_left_flange"]).grid(row=0, column=0, sticky="w", padx=10, pady=4)
+        ttk.Checkbutton(lf4, text="Semelle comprimée bloquée à droite", variable=self.vars["support_right_flange"]).grid(row=1, column=0, sticky="w", padx=10, pady=4)
+        ttk.Checkbutton(lf4, text="Charge appliquée sur la semelle supérieure", variable=self.vars["load_on_top_flange"]).grid(row=2, column=0, sticky="w", padx=10, pady=4)
+        LabeledEntry(lf4, "Nombre de blocages intermédiaires", self.vars["intermediate_restraints"], width=12).grid(row=3, column=0, sticky="w", padx=8, pady=4)
+
+        note = tk.Text(frm, height=9, wrap="word")
+        note.grid(row=2, column=0, columnspan=3, sticky="ew", padx=6, pady=6)
+        note.insert(
+            "1.0",
+            "Application acier EC3 de type avant-projet / vérification guidée.\n\n"
+            "- Choisir Beam ou Column.\n"
+            "- Choisir un profil catalogue ou saisir un profil personnalisé.\n"
+            "- Les onglets affichent : classe de section, résistances N-V-M, flambement et déversement.\n"
+            "- Les conditions limites influencent la longueur de déversement simplifiée.\n\n"
+            "Important : le moteur est structuré pour l'EC3 sur profils I/H laminés, mais les formules d'interaction et de déversement restent ici simplifiées pour un usage d'interface et de pré-vérification."
+        )
+        note.configure(state="disabled")
+
+    def _build_summary_tab(self):
+        self.summary_text = tk.Text(self.tab_summary, wrap="word")
+        self.summary_text.pack(fill="both", expand=True, padx=10, pady=10)
+
+    def _build_section_tab(self):
+        self.fig_section = Figure(figsize=(7, 6), dpi=100)
+        self.ax_section = self.fig_section.add_subplot(111)
+        self.canvas_section = FigureCanvasTkAgg(self.fig_section, master=self.tab_section)
+        self.canvas_section.get_tk_widget().pack(fill="both", expand=True)
+
+    def _build_class_tab(self):
+        self.fig_class = Figure(figsize=(10, 6), dpi=100)
+        self.ax_class1 = self.fig_class.add_subplot(121)
+        self.ax_class2 = self.fig_class.add_subplot(122)
+        self.fig_class.tight_layout(pad=2.0)
+        self.canvas_class = FigureCanvasTkAgg(self.fig_class, master=self.tab_class)
+        self.canvas_class.get_tk_widget().pack(fill="both", expand=True)
+
+    def _build_resistance_tab(self):
+        self.fig_res = Figure(figsize=(10, 8), dpi=100)
+        self.ax_res1 = self.fig_res.add_subplot(311)
+        self.ax_res2 = self.fig_res.add_subplot(312)
+        self.ax_res3 = self.fig_res.add_subplot(313)
+        self.fig_res.tight_layout(pad=2.0)
+        self.canvas_res = FigureCanvasTkAgg(self.fig_res, master=self.tab_resistance)
+        self.canvas_res.get_tk_widget().pack(fill="both", expand=True)
+
+    def _build_buckling_tab(self):
+        self.fig_buck = Figure(figsize=(10, 7), dpi=100)
+        self.ax_buck1 = self.fig_buck.add_subplot(211)
+        self.ax_buck2 = self.fig_buck.add_subplot(212)
+        self.fig_buck.tight_layout(pad=2.0)
+        self.canvas_buck = FigureCanvasTkAgg(self.fig_buck, master=self.tab_buckling)
+        self.canvas_buck.get_tk_widget().pack(fill="both", expand=True)
+
+    def _build_ltb_tab(self):
+        self.fig_ltb = Figure(figsize=(9, 6), dpi=100)
+        self.ax_ltb = self.fig_ltb.add_subplot(111)
+        self.canvas_ltb = FigureCanvasTkAgg(self.fig_ltb, master=self.tab_ltb)
+        self.canvas_ltb.get_tk_widget().pack(fill="both", expand=True)
+
+    def _build_formulas_tab(self):
+        cols = ("Valeur", "Résultat", "Formule", "Référence")
+        self.tree = ttk.Treeview(self.tab_formulas, columns=cols, show="headings")
+        for c, w in zip(cols, (120, 130, 420, 220)):
+            self.tree.heading(c, text=c)
+            self.tree.column(c, width=w, anchor="w")
+        self.tree.pack(fill="both", expand=True, padx=10, pady=10)
+
+    def apply_catalog_profile(self):
+        try:
+            profile = self.catalog.get(self.vars["profile_name"].get())
+            self.vars["h"].set(profile["h_mm"])
+            self.vars["b"].set(profile["b_mm"])
+            self.vars["tw"].set(profile["tw_mm"])
+            self.vars["tf"].set(profile["tf_mm"])
+            self.vars["r"].set(profile["r_mm"])
+            self.vars["profile_mode"].set("Catalogue")
+            self.compute_and_refresh()
+        except Exception as e:
+            messagebox.showerror("Erreur profil", str(e))
+
+    def _sync_profile_to_vars(self):
+        if self.inputs.profile_name in self.catalog.profiles:
+            profile = self.catalog.get(self.inputs.profile_name)
+            self.vars["h"].set(profile["h_mm"])
+            self.vars["b"].set(profile["b_mm"])
+            self.vars["tw"].set(profile["tw_mm"])
+            self.vars["tf"].set(profile["tf_mm"])
+            self.vars["r"].set(profile["r_mm"])
+
+    def read_inputs(self):
+        self.inputs = SteelMemberInputs(
+            member_type=self.vars["member_type"].get(),
+            profile_mode=self.vars["profile_mode"].get(),
+            profile_name=self.vars["profile_name"].get(),
+            h_mm=float(self.vars["h"].get()),
+            b_mm=float(self.vars["b"].get()),
+            tw_mm=float(self.vars["tw"].get()),
+            tf_mm=float(self.vars["tf"].get()),
+            r_mm=float(self.vars["r"].get()),
+            steel_grade=self.vars["steel_grade"].get(),
+            gamma_M0=float(self.vars["gamma_M0"].get()),
+            gamma_M1=float(self.vars["gamma_M1"].get()),
+            NEd_kN=float(self.vars["NEd"].get()),
+            VEd_kN=float(self.vars["VEd"].get()),
+            MyEd_kNm=float(self.vars["MyEd"].get()),
+            MzEd_kNm=float(self.vars["MzEd"].get()),
+            Lt_m=float(self.vars["Lt"].get()),
+            Ly_m=float(self.vars["Ly"].get()),
+            Lz_m=float(self.vars["Lz"].get()),
+            ky=float(self.vars["ky"].get()),
+            kz=float(self.vars["kz"].get()),
+            klt=float(self.vars["klt"].get()),
+            buckling_curve_y=self.vars["buckling_curve_y"].get(),
+            buckling_curve_z=self.vars["buckling_curve_z"].get(),
+            ltb_curve=self.vars["ltb_curve"].get(),
+            support_left_flange=bool(self.vars["support_left_flange"].get()),
+            support_right_flange=bool(self.vars["support_right_flange"].get()),
+            load_on_top_flange=bool(self.vars["load_on_top_flange"].get()),
+            intermediate_restraints=int(self.vars["intermediate_restraints"].get()),
+        )
+        if min(self.inputs.h_mm, self.inputs.b_mm, self.inputs.tw_mm, self.inputs.tf_mm) <= 0:
+            raise ValueError("Les dimensions de section doivent être strictement positives.")
+        if self.inputs.h_mm <= 2 * self.inputs.tf_mm:
+            raise ValueError("La hauteur totale doit être supérieure à 2 tf.")
+        if self.inputs.b_mm <= self.inputs.tw_mm:
+            raise ValueError("La largeur b doit être supérieure à tw.")
+
+    def compute_and_refresh(self):
+        try:
+            self.read_inputs()
+            self.props = profile_properties(self.inputs)
+            self.cls = section_classification(self.inputs)
+            self.rd = section_resistances(self.inputs)
+            self.util = section_utilization(self.inputs)
+            self.buck_y = euler_buckling_resistance(self.inputs, "y")
+            self.buck_z = euler_buckling_resistance(self.inputs, "z")
+            self.ltb = lateral_torsional_buckling(self.inputs)
+            self._refresh_summary()
+            self._refresh_section()
+            self._refresh_class()
+            self._refresh_resistance()
+            self._refresh_buckling()
+            self._refresh_ltb()
+            self._refresh_formulas()
+        except Exception as e:
+            messagebox.showerror("Erreur de calcul", str(e))
+
+    def _refresh_summary(self):
+        txt = []
+        txt.append("SYNTHÈSE ACIER EC3\n\n")
+        txt.append(f"Élément : {self.inputs.member_type}\n")
+        txt.append(f"Profil : {self.inputs.profile_name} ({self.inputs.profile_mode})\n")
+        txt.append(f"Acier : {self.inputs.steel_grade} ; fy = {fy_from_grade(self.inputs.steel_grade):.0f} MPa\n\n")
+        txt.append("GÉOMÉTRIE ET PROPRIÉTÉS\n")
+        txt.append(f"h/b/tw/tf/r = {self.inputs.h_mm:.1f}/{self.inputs.b_mm:.1f}/{self.inputs.tw_mm:.1f}/{self.inputs.tf_mm:.1f}/{self.inputs.r_mm:.1f} mm\n")
+        txt.append(f"A = {self.props['A_cm2']:.2f} cm² ; Iy = {self.props['Iy_cm4']:.1f} cm4 ; Iz = {self.props['Iz_cm4']:.1f} cm4\n")
+        txt.append(f"Wel,y = {self.props['Wel_y_mm3']/1e3:.1f} cm3 ; Wpl,y = {self.props['Wpl_y_mm3']/1e3:.1f} cm3\n\n")
+        txt.append("CLASSE DE SECTION\n")
+        txt.append(f"Semelle : classe {self.cls['flange_class']} ; âme : classe {self.cls['web_class']} ; classe retenue = {self.cls['overall_class']}\n")
+        txt.append(f"cf/tf = {self.cls['cf_tf']:.2f} ; hw/tw = {self.cls['hw_tw']:.2f} ; epsilon = {self.cls['epsilon']:.3f}\n\n")
+        txt.append("RÉSISTANCES DE SECTION\n")
+        txt.append(f"Npl,Rd = {self.rd['Npl_Rd_kN']:.1f} kN ; Vpl,Rd = {self.rd['Vpl_Rd_kN']:.1f} kN\n")
+        txt.append(f"My,Rd = {self.rd['My_Rd_kNm']:.1f} kNm ; Mz,Rd = {self.rd['Mz_Rd_kNm']:.1f} kNm\n")
+        txt.append(f"Taux N = {self.util['n_ratio']:.3f} ; V = {self.util['v_ratio']:.3f} ; My = {self.util['my_ratio']:.3f} ; Mz = {self.util['mz_ratio']:.3f}\n")
+        txt.append(f"Interaction linéaire simplifiée N + My + Mz = {self.util['interaction_linear']:.3f}\n\n")
+        txt.append("STABILITÉ\n")
+        txt.append(f"Flambement y : chi = {self.buck_y['chi']:.3f} ; Nb,Rd = {self.buck_y['Nb_Rd_kN']:.1f} kN\n")
+        txt.append(f"Flambement z : chi = {self.buck_z['chi']:.3f} ; Nb,Rd = {self.buck_z['Nb_Rd_kN']:.1f} kN\n")
+        txt.append(f"Déversement : chiLT = {self.ltb['chi_LT']:.3f} ; Mb,Rd = {self.ltb['Mb_Rd_kNm']:.1f} kNm\n\n")
+        txt.append("REMARQUE\n")
+        txt.append("Le moteur de calcul est organisé selon l'EC3 pour profils I/H. Les formules de flambement sont directement de type courbes de flambement, mais la modélisation du déversement et des interactions est volontairement simplifiée pour garder une interface claire et extensible.\n")
+
+        self.summary_text.configure(state="normal")
+        self.summary_text.delete("1.0", "end")
+        self.summary_text.insert("1.0", "".join(txt))
+        self.summary_text.configure(state="disabled")
+
+    def _refresh_section(self):
+        self.ax_section.clear()
+        ax = self.ax_section
+        h = self.inputs.h_mm
+        b = self.inputs.b_mm
+        tw = self.inputs.tw_mm
+        tf = self.inputs.tf_mm
+        scale = max(h, b)
+        x0 = (b - tw) / 2.0
+
+        top = Rectangle((0, h - tf), b, tf, fill=False, linewidth=2)
+        bot = Rectangle((0, 0), b, tf, fill=False, linewidth=2)
+        web = Rectangle((x0, tf), tw, h - 2 * tf, fill=False, linewidth=2)
+        for patch in (top, bot, web):
+            ax.add_patch(patch)
+
+        ax.set_xlim(-0.15 * scale, b + 0.25 * scale)
+        ax.set_ylim(-0.15 * scale, h + 0.15 * scale)
+        ax.set_aspect("equal")
+        ax.set_title(f"Profil {self.inputs.profile_name} - section I/H")
+        ax.text(b / 2, h + 0.06 * scale, f"b = {b:.1f} mm", ha="center")
+        ax.text(b + 0.10 * scale, h / 2, f"h = {h:.1f} mm", rotation=90, va="center")
+        ax.text(b + 0.05 * scale, h - tf / 2, f"tf = {tf:.1f}", va="center")
+        ax.text(x0 + tw / 2, h / 2, f"tw = {tw:.1f}", ha="center", va="center")
+        ax.grid(True, alpha=0.2)
+        self.canvas_section.draw_idle()
+
+    def _refresh_class(self):
+        self.ax_class1.clear()
+        self.ax_class2.clear()
+
+        for ax in [self.ax_class1, self.ax_class2]:
+            ax.grid(True, alpha=0.25)
+
+        self._draw_class_gauge(
+            self.ax_class1,
+            value=self.cls["cf_tf"],
+            limits=self.cls["flange_limits"],
+            title=f"Semelle : c/t = {self.cls['cf_tf']:.2f}",
+            chosen=self.cls["flange_class"],
+        )
+        self._draw_class_gauge(
+            self.ax_class2,
+            value=self.cls["hw_tw"],
+            limits=self.cls["web_limits"],
+            title=f"Âme : hw/t = {self.cls['hw_tw']:.2f}",
+            chosen=self.cls["web_class"],
+        )
+        self.canvas_class.draw_idle()
+
+    def _draw_class_gauge(self, ax, value: float, limits: List[Tuple[int, float]], title: str, chosen: int):
+        xvals = [0.0, limits[-1][1] * 1.35]
+        ax.plot(xvals, [0, 0], linewidth=8)
+        y = 0.0
+        prev = 0.0
+        labels = []
+        for cls, lim in limits:
+            ax.fill_between([prev, lim], y - 0.2, y + 0.2, alpha=0.25)
+            ax.axvline(lim, linestyle="--", linewidth=1)
+            labels.append((0.5 * (prev + lim), f"Classe {cls}"))
+            prev = lim
+        ax.fill_between([prev, xvals[1]], y - 0.2, y + 0.2, alpha=0.15)
+        labels.append((0.5 * (prev + xvals[1]), "Classe 4"))
+        for x, txt in labels:
+            ax.text(x, 0.32, txt, ha="center")
+        ax.scatter([value], [0], s=120)
+        ax.text(value, -0.35, f"mesuré = {value:.2f}\nretenu = classe {chosen}", ha="center")
+        ax.set_ylim(-0.8, 0.8)
+        ax.set_yticks([])
+        ax.set_title(title)
+        ax.set_xlabel("Élancement local")
+
+    def _refresh_resistance(self):
+        for ax in [self.ax_res1, self.ax_res2, self.ax_res3]:
+            ax.clear()
+            ax.grid(True, alpha=0.25)
+
+        labels1 = ["Npl,Rd", "Vpl,Rd"]
+        rd1 = [self.rd["Npl_Rd_kN"], self.rd["Vpl_Rd_kN"]]
+        ed1 = [abs(self.inputs.NEd_kN), abs(self.inputs.VEd_kN)]
+        x = np.arange(len(labels1))
+        self.ax_res1.bar(x - 0.18, ed1, width=0.36, label="Effort Ed")
+        self.ax_res1.bar(x + 0.18, rd1, width=0.36, label="Résistance Rd")
+        self.ax_res1.set_xticks(x)
+        self.ax_res1.set_xticklabels(labels1)
+        self.ax_res1.set_ylabel("kN")
+        self.ax_res1.legend()
+        self.ax_res1.set_title("Comparaison efforts / résistances")
+
+        labels2 = ["My,Rd", "Mz,Rd"]
+        rd2 = [self.rd["My_Rd_kNm"], self.rd["Mz_Rd_kNm"]]
+        ed2 = [abs(self.inputs.MyEd_kNm), abs(self.inputs.MzEd_kNm)]
+        x2 = np.arange(len(labels2))
+        self.ax_res2.bar(x2 - 0.18, ed2, width=0.36, label="Moment Ed")
+        self.ax_res2.bar(x2 + 0.18, rd2, width=0.36, label="Résistance Rd")
+        self.ax_res2.set_xticks(x2)
+        self.ax_res2.set_xticklabels(labels2)
+        self.ax_res2.set_ylabel("kNm")
+        self.ax_res2.legend()
+
+        util_names = ["N", "V", "My", "Mz", "N+My+Mz"]
+        util_vals = [
+            self.util["n_ratio"],
+            self.util["v_ratio"],
+            self.util["my_ratio"],
+            self.util["mz_ratio"],
+            self.util["interaction_linear"],
+        ]
+        x3 = np.arange(len(util_names))
+        self.ax_res3.bar(x3, util_vals)
+        self.ax_res3.axhline(1.0, linestyle="--")
+        self.ax_res3.set_xticks(x3)
+        self.ax_res3.set_xticklabels(util_names)
+        self.ax_res3.set_ylabel("Taux d'utilisation")
+        self.ax_res3.set_title("Taux de section")
+        self.canvas_res.draw_idle()
+
+    def _refresh_buckling(self):
+        self.ax_buck1.clear()
+        self.ax_buck2.clear()
+        self.ax_buck1.grid(True, alpha=0.25)
+        self.ax_buck2.grid(True, alpha=0.25)
+
+        lam = np.linspace(0.2, max(self.buck_y["lambda_bar"], self.buck_z["lambda_bar"], 2.0), 120)
+        for curve_name, alpha in BUCKLING_CURVES.items():
+            phi = 0.5 * (1.0 + alpha * (lam - 0.2) + lam ** 2)
+            chi = 1.0 / (phi + np.sqrt(np.maximum(phi ** 2 - lam ** 2, 0.0)))
+            self.ax_buck1.plot(lam, chi, label=curve_name)
+        self.ax_buck1.scatter([self.buck_y["lambda_bar"]], [self.buck_y["chi"]], s=60, label="axe y")
+        self.ax_buck1.scatter([self.buck_z["lambda_bar"]], [self.buck_z["chi"]], s=60, label="axe z")
+        self.ax_buck1.set_xlabel("Slenderness réduite λ̄")
+        self.ax_buck1.set_ylabel("Facteur χ")
+        self.ax_buck1.set_title("Courbes de flambement")
+        self.ax_buck1.legend(ncol=4)
+
+        axes = ["y", "z"]
+        ed = [abs(self.inputs.NEd_kN), abs(self.inputs.NEd_kN)]
+        rd = [self.buck_y["Nb_Rd_kN"], self.buck_z["Nb_Rd_kN"]]
+        x = np.arange(2)
+        self.ax_buck2.bar(x - 0.18, ed, width=0.36, label="NEd")
+        self.ax_buck2.bar(x + 0.18, rd, width=0.36, label="Nb,Rd")
+        self.ax_buck2.set_xticks(x)
+        self.ax_buck2.set_xticklabels(axes)
+        self.ax_buck2.set_ylabel("kN")
+        self.ax_buck2.set_title("Vérification de flambement")
+        self.ax_buck2.legend()
+        self.canvas_buck.draw_idle()
+
+    def _refresh_ltb(self):
+        self.ax_ltb.clear()
+        self.ax_ltb.grid(True, alpha=0.25)
+        lam = np.linspace(0.2, max(self.ltb["lambda_LT"], 2.0), 120)
+        for curve_name, alpha in BUCKLING_CURVES.items():
+            phi = 0.5 * (1.0 + alpha * (lam - 0.2) + lam ** 2)
+            chi = 1.0 / (phi + np.sqrt(np.maximum(phi ** 2 - lam ** 2, 0.0)))
+            self.ax_ltb.plot(lam, chi, label=f"LT {curve_name}")
+        self.ax_ltb.scatter([self.ltb["lambda_LT"]], [self.ltb["chi_LT"]], s=80, label="cas étudié")
+        self.ax_ltb.axhline(abs(self.inputs.MyEd_kNm) / max(self.ltb["Mb_Rd_kNm"], 1e-9), linestyle="--")
+        self.ax_ltb.set_xlabel("Slenderness réduite λLT")
+        self.ax_ltb.set_ylabel("Facteur χLT")
+        self.ax_ltb.set_title(f"Déversement simplifié - Mb,Rd = {self.ltb['Mb_Rd_kNm']:.1f} kNm")
+        self.ax_ltb.legend(ncol=3)
+        self.canvas_ltb.draw_idle()
+
+    def _refresh_formulas(self):
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for row in formula_rows(self.inputs):
+            self.tree.insert("", "end", values=row)
+
+    def save_case_json(self):
+        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.inputs.to_json(), f, ensure_ascii=False, indent=2)
+        messagebox.showinfo("OK", "Cas enregistré.")
+
+    def load_case_json(self):
+        path = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        self.inputs = SteelMemberInputs(**data)
+        for key in self.vars:
+            source_key = {
+                "h": "h_mm", "b": "b_mm", "tw": "tw_mm", "tf": "tf_mm", "r": "r_mm",
+                "NEd": "NEd_kN", "VEd": "VEd_kN", "MyEd": "MyEd_kNm", "MzEd": "MzEd_kNm",
+                "Lt": "Lt_m", "Ly": "Ly_m", "Lz": "Lz_m",
+            }.get(key, key)
+            if hasattr(self.inputs, source_key):
+                self.vars[key].set(getattr(self.inputs, source_key))
+        self.compute_and_refresh()
+
+    def load_catalog_json(self):
+        path = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        self.catalog.load_json(path)
+        self.profile_combo.combo.configure(values=self.catalog.names())
+        messagebox.showinfo("OK", "Catalogue chargé.")
+
+    def export_catalog_json(self):
+        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        self.catalog.save_json(path)
+        messagebox.showinfo("OK", "Catalogue exporté.")
+
+
+if __name__ == "__main__":
+    app = App()
+    app.mainloop()

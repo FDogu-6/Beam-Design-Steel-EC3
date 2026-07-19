@@ -1,23 +1,32 @@
-Application Python avec interface graphique permettant de réaliser automatiquement les principales opérations du projet.
+# Calculateur de Poutres Acier EC3
+
+Application Python avec interface graphique permettant de dimensionner et vérifier des poutres en acier selon l'Eurocode 3 (EC3).
 
 ## Fonctionnalités
 
-- Interface graphique simple avec Tkinter.
-- Import et traitement des données.
-- Analyse et calculs automatiques.
-- Génération de fichiers de sortie.
-- Export des résultats.
-- Gestion des erreurs et validation des données.
+- Calcul des poutres par la méthode des éléments finis (FEM).
+- Gestion des charges réparties et des moments sur les axes fort et faible.
+- Calcul des efforts tranchants, moments fléchissants, torsion et déplacements.
+- Vérification des critères de résistance et de service selon l'Eurocode 3.
+- Classification automatique des sections acier.
+- Vérification du flambement latéral (LTB) et des critères de déformation.
+- Visualisation du modèle de poutre en 3D.
+- Génération de diagrammes :
+  - efforts tranchants,
+  - moments fléchissants,
+  - déformations,
+  - torsion.
+- Interface graphique interactive avec Tkinter.
 
 ## Dépendances
 
 Installer les bibliothèques nécessaires :
 
 ```bash
-pip install -r requirements.txt
+pip install numpy matplotlib tkinter
 ```
 
-ou, si aucun fichier `requirements.txt` n'est fourni, installer les dépendances manuellement.
+Selon la configuration, d'autres dépendances peuvent être nécessaires.
 
 ## Lancement
 
@@ -29,14 +38,8 @@ python main.py
 
 ## Utilisation
 
-1. Lancer l'application.
-2. Charger les données nécessaires.
-3. Configurer les options souhaitées.
-4. Exécuter le traitement.
-5. Consulter ou exporter les résultats.
-
-## Structure
-
-- **src/** : code source.
-- **data/** : fichiers d'entrée.
-- **output/** : résultats générés.
+1. Choisir la section acier.
+2. Définir les portées de la poutre.
+3. Saisir les charges et les conditions d'appui.
+4. Lancer le calcul.
+5. Consulter les diagrammes, les vérifications EC3 et les résultats numériques.
